@@ -43,6 +43,23 @@
 //  不感帯にあるセルはメモリから消す (停止判定にも local_costmap にも入らず、DWB も避けない)。
 //  不感帯の中では経路上の人も見えなくなるため、不感帯を付ける区間は最小限にすること。
 //
+// 迂回 (avoid / avoid_wait、ウェイポイントの個別設定 zone_avoid などで指定):
+//  地図にない止まっている障害物 (荷物・止まっているロボットや人) を避けて通る。
+//    - 最初に見えてから最後に見えたときまでが avoid_wait [s] 以上のセルを「止まっている」とし、
+//      メモリから消えるまで止まっている扱いのままにする (低い荷物は近づくと視野の下に外れて
+//      見えなくなるため、見えなくなっただけで迂回をやめないように)。止まっているセルから
+//      stationary_merge_radius 以内でつながっているセルも同じ物として扱う。
+//      歩いている人は同じセルに居続けないので対象にならず、今までどおり止まって待つ。
+//    - avoid が有効な区間では、ロボットから avoid_radius 以内の止まっている障害物のセルを
+//      global_costmap (costmap_marking_topic) に書き込む。グローバルプランナが地図の障害物も含めて
+//      避けた最短の経路を作り直すため、迂回は必要最小限で、地図の障害物には重ならない。
+//      書き込むときは avoid_margin だけ太らせる (DWB が通れる間隔を空けるため)。
+//    - 止まっている障害物のセルでは、プランが車体の幅 (footprint_half_width + self_filter_margin)
+//      以内を通るときだけ止まる (迂回の経路ができるまでの間と、迂回できないとき)。
+//      迂回経路が検出帯の幅の内側を通っても止まらず、DWB が local_costmap を見て避ける。
+//  global_costmap は毎周期センサの周り (max_range) を消去 (costmap_clearing_topic) してから書き込むため、
+//  障害物が無くなる・迂回の区間が終わるとセルは消え、元の経路に戻る。
+//
 // 可視化 (RViz):
 //  obstacle_monitor/markers (MarkerArray)
 //    - cells     : 障害物セル (床から最も高い点までの柱)。
@@ -107,6 +124,8 @@ struct MemCell
   double y{0.0};
   double z_top{0.0};  // セル内で見えた最も高い点の z (global frame)。視野内判定に使う
   rclcpp::Time last_seen{0, 0, RCL_ROS_TIME};
+  rclcpp::Time first_seen{0, 0, RCL_ROS_TIME};  // このセルが (メモリから消えずに) 最初に見えた時刻
+  bool stationary{false};  // avoid_wait 以上見え続けた (止まっている障害物)。メモリから消えるまで保つ
 };
 
 // 検出範囲の設定 (ウェイポイントの属性ごと)
@@ -122,6 +141,8 @@ struct ZoneProfile
   double costmap_margin{0.0};
   double lookahead{6.0};
   double lookbehind{1.0};
+  int avoid{0};            // 1 なら止まっている障害物を迂回する
+  double avoid_wait{1.0};  // この時間以上同じ場所に見え続けたら止まっている障害物とする [s]
 };
 
 // 属性の種類 (waypoint_manager の type と同じ)
@@ -140,6 +161,8 @@ bool setZoneField(ZoneProfile & z, const std::string & field, double v)
   else if (field == "costmap_margin") {z.costmap_margin = std::max(0.0, v);}
   else if (field == "lookahead") {z.lookahead = std::max(0.0, v);}
   else if (field == "lookbehind") {z.lookbehind = std::max(0.0, v);}
+  else if (field == "avoid") {z.avoid = v >= 0.5 ? 1 : 0;}
+  else if (field == "avoid_wait") {z.avoid_wait = std::max(0.0, v);}
   else {return false;}
   return true;
 }
@@ -249,6 +272,14 @@ public:
     // 既定: pass_through は不感帯 左 1.0・右 0.0、costmap 除外 0.35 m。他の属性は不感帯・costmap 除外なし。
     // 検出帯はどれも 前方 2.0 m・後方 0 m・左右 0.45 m、セル数 2
     const auto zone_topic = declare_parameter<std::string>("zone_topic", "/wizurg/obstacle_zone");
+    // 迂回: この距離以内の止まっている障害物を global_costmap に書き込む [m]
+    avoid_radius_ = declare_parameter<double>("avoid_radius", 6.0);
+    // 点群はまばらなので、この時間以内の途切れは「見え続けている」とみなす [s]
+    // 迂回: global_costmap に書き込むときに障害物を太らせる幅 [m] (DWB が迂回経路を通れるように)
+    avoid_margin_ = declare_parameter<double>("avoid_margin", 0.1);
+    // 迂回: 止まっている障害物のセルからこの距離以内のセルも同じ物として扱う [m]
+    stationary_merge_radius_ = declare_parameter<double>("stationary_merge_radius", 0.2);
+    stationary_merge_steps_ = static_cast<int>(declare_parameter<int>("stationary_merge_steps", 3));
     zone_timeout_ = declare_parameter<double>("zone_timeout", 1.0);
     for (const auto & type : kZoneTypes) {
       ZoneProfile d;
@@ -270,11 +301,13 @@ public:
       z.costmap_margin = declare_parameter<double>(pre + "costmap_margin", d.costmap_margin);
       z.lookahead = declare_parameter<double>(pre + "lookahead", d.lookahead);
       z.lookbehind = declare_parameter<double>(pre + "lookbehind", d.lookbehind);
+      z.avoid = static_cast<int>(declare_parameter<int>(pre + "avoid", d.avoid));
+      z.avoid_wait = declare_parameter<double>(pre + "avoid_wait", d.avoid_wait);
       // 範囲外の値を丸める
       ZoneProfile c;
       for (const auto & f : {"stop_distance", "stop_distance_back", "path_clearance_left",
           "path_clearance_right", "deadband_left_ratio", "deadband_right_ratio", "costmap_margin",
-          "lookahead", "lookbehind"})
+          "lookahead", "lookbehind", "avoid", "avoid_wait"})
       {
         setZoneField(c, f, zoneField(z, f));
       }
@@ -362,6 +395,8 @@ private:
     if (f == "costmap_margin") {return z.costmap_margin;}
     if (f == "lookahead") {return z.lookahead;}
     if (f == "lookbehind") {return z.lookbehind;}
+    if (f == "avoid") {return z.avoid;}
+    if (f == "avoid_wait") {return z.avoid_wait;}
     return 0.0;
   }
 
@@ -393,13 +428,15 @@ private:
     costmap_margin_ = z.costmap_margin;
     zone_lookahead_ = z.lookahead;
     zone_lookbehind_ = z.lookbehind;
+    avoid_ = z.avoid != 0;
+    avoid_wait_ = z.avoid_wait;
     const std::string label = type + (overrides > 0 ? " (+" + std::to_string(overrides) + ")" : "");
     if (label != zone_label_) {
       RCLCPP_INFO(
         get_logger(), "検出範囲を切り替えました: %s (前方 %.2f / 後方 %.2f / 左 %.2f / 右 %.2f m, "
-        "不感帯 左 %.2f / 右 %.2f m, costmap 除外 %.2f m)", label.c_str(), z.stop_distance,
+        "不感帯 左 %.2f / 右 %.2f m, costmap 除外 %.2f m, 迂回 %s)", label.c_str(), z.stop_distance,
         z.stop_distance_back, z.path_clearance_left, z.path_clearance_right, deadband_left_,
-        deadband_right_, z.costmap_margin);
+        deadband_right_, z.costmap_margin, z.avoid ? ("する (" + std::to_string(z.avoid_wait).substr(0, 4) + " s)").c_str() : "しない");
     }
     zone_type_ = type;
     zone_label_ = label;
@@ -471,11 +508,13 @@ private:
         result.reason = p.get_name() + " は 0 以上の数値にしてください";
         return result;
       }
-      if (field == "min_blocking_cells" &&
-        (t != rclcpp::ParameterType::PARAMETER_INTEGER || p.as_int() < 1))
+      if ((field == "min_blocking_cells" || field == "avoid") &&
+        (t != rclcpp::ParameterType::PARAMETER_INTEGER ||
+        (field == "avoid" ? (p.as_int() != 0 && p.as_int() != 1) : p.as_int() < 1)))
       {
         result.successful = false;
-        result.reason = p.get_name() + " は 1 以上の整数にしてください";
+        result.reason = p.get_name() + (field == "avoid" ? " は 0 か 1 の整数にしてください" :
+          " は 1 以上の整数にしてください");
         return result;
       }
     }
@@ -558,9 +597,72 @@ private:
       // 不感帯のセルを消す。残ったセルで停止判定する
       ignored_cells = eraseCellsNearPath(deadband_zone, deadband_left_, deadband_right_);
     }
+    // 迂回: ロボットの近くの止まっている障害物のセル (global_costmap に書き込んで避ける)
+    std::set<int64_t> avoid_keys;
+    std::vector<Point3> avoid_points;
+    if (avoid_) {
+      // 止まっている障害物のセルと、そこから stationary_merge_radius 以内でつながっているセルを
+      // (つながりをたどって) 同じ物として扱う。YVT は 1 フレームに視野の一部しか測らないため、
+      // 止まっている物の縁や、回り込んで新しく見えた面のセルは、まだ avoid_wait 見えていない。
+      // それを通常の幅で停止判定すると、迂回の途中で止まってしまう
+      const int reach = std::max(0, static_cast<int>(std::ceil(stationary_merge_radius_ / cell_size_ - 1e-9)));
+      // たどるのは stationary_merge_steps 段まで (壁沿いを歩く人まで壁とつながって
+      // 「止まっている物」にならないように)
+      std::vector<std::pair<int64_t, int>> queue;  // {セル, 止まっているセルからの段数}
+      for (const auto & kv : memory_) {
+        const MemCell & c = kv.second;
+        if (c.stationary && std::hypot(c.x - robot.x(), c.y - robot.y()) <= avoid_radius_) {
+          avoid_keys.insert(kv.first);
+          queue.emplace_back(kv.first, 0);
+        }
+      }
+      for (size_t qi = 0; qi < queue.size(); ++qi) {
+        const auto [key, depth] = queue[qi];
+        if (depth >= stationary_merge_steps_) {
+          continue;
+        }
+        const MemCell & c = memory_.at(key);
+        const int ix = cellIndex(c.x);
+        const int iy = cellIndex(c.y);
+        for (int dx = -reach; dx <= reach; ++dx) {
+          for (int dy = -reach; dy <= reach; ++dy) {
+            if (dx * dx + dy * dy > reach * reach) {
+              continue;
+            }
+            const int64_t k = cellKey(ix + dx, iy + dy);
+            const auto it = memory_.find(k);
+            if (it == memory_.end() || avoid_keys.count(k) ||
+              std::hypot(it->second.x - robot.x(), it->second.y - robot.y()) > avoid_radius_)
+            {
+              continue;
+            }
+            avoid_keys.insert(k);
+            queue.emplace_back(k, depth + 1);
+          }
+        }
+      }
+      // global_costmap には avoid_margin だけ太らせて書き込む。プランナは車体の幅ぎりぎりの経路を
+      // 引くことがあり、そのままだと DWB が通れずに止まる (No valid trajectories) ため
+      const int rings = std::max(0, static_cast<int>(std::lround(avoid_margin_ / cell_size_)));
+      std::set<int64_t> marked;
+      for (const int64_t k : avoid_keys) {
+        const MemCell & c = memory_.at(k);
+        const int ix = cellIndex(c.x);
+        const int iy = cellIndex(c.y);
+        for (int dx = -rings; dx <= rings; ++dx) {
+          for (int dy = -rings; dy <= rings; ++dy) {
+            if (dx * dx + dy * dy > rings * rings || !marked.insert(cellKey(ix + dx, iy + dy)).second) {
+              continue;
+            }
+            avoid_points.push_back(Point3{
+                (ix + dx + 0.5) * cell_size_, (iy + dy + 0.5) * cell_size_, c.z_top});
+          }
+        }
+      }
+    }
     std::vector<std::pair<double, double>> zone;
     const bool blocked = findBlockingCells(
-      robot.x(), robot.y(), min_blocking_cells_, blocking_keys, zone);
+      robot.x(), robot.y(), min_blocking_cells_, avoid_keys, blocking_keys, avoiding_cells_, zone);
     updateStopState(blocked, stamp);
 
     std_msgs::msg::Header global_header;
@@ -589,10 +691,11 @@ private:
     pub_memory_cloud_->publish(makeCloud(global_header, memory_points));
 
     if (publish_markers_) {
-      publishMarkers(global_header, stamp, robot, blocking_keys, zone, deadband_zone, ignored_cells);
+      publishMarkers(
+        global_header, stamp, robot, blocking_keys, avoid_keys, zone, deadband_zone, ignored_cells);
       publishGridCells(global_header, stamp, blocking_keys);
     }
-    publishCostmapPlaceholders(cloud->header);
+    publishCostmapOutputs(cloud->header, global_header, avoid_points);
   }
 
   // ------------------------------------------------------------------ helpers
@@ -672,7 +775,17 @@ private:
       c.z_top = fresh ? std::max(c.z_top, p.z) : p.z;
       c.x = p.x;
       c.y = p.y;
+      // 最初に見えてから最後に見えたときまでが avoid_wait 以上なら止まっている障害物とする。
+      // 途中の途切れは、メモリから消えない限り (= 居なくなったことを確認するまで) 許す。
+      // YVT は 1 フレームに視野の一部しか測らず、同じセルに点が来る間隔はまちまちなため。
+      // 歩いている人は同じセルに居る時間が短い (1 m/s で 0.5 秒程度) ので対象にならない
+      if (c.first_seen.nanoseconds() == 0) {
+        c.first_seen = stamp;
+      }
       c.last_seen = stamp;
+      if ((c.last_seen - c.first_seen).seconds() >= avoid_wait_) {
+        c.stationary = true;
+      }
     }
 
     const tf2::Transform global_to_sensor = sensor_to_global.inverse();
@@ -787,11 +900,14 @@ private:
   // 停止判定の範囲 (プランに沿って後方 stop_distance_back 〜 前方 stop_distance、
   // 中心線から左 path_clearance_left・右 path_clearance_right) にあるメモリのセルを集め、
   // min_cells 個以上あれば true を返す。zone には判定に使ったプランの区間を返す (可視化用)
+  // avoid_keys (迂回する止まっている障害物) のセルは、プランが車体の幅以内を通るときだけ数える。
+  // avoided には、検出帯にはかかるが迂回するため数えなかったセルの数を返す
   bool findBlockingCells(
-    double rx, double ry, int min_cells, std::vector<int64_t> & blocking,
-    std::vector<std::pair<double, double>> & zone) const
+    double rx, double ry, int min_cells, const std::set<int64_t> & avoid_keys,
+    std::vector<int64_t> & blocking, int & avoided, std::vector<std::pair<double, double>> & zone) const
   {
     blocking.clear();
+    avoided = 0;
     zone.clear();
     if (path_.size() < 2) {
       return false;
@@ -877,9 +993,15 @@ private:
         }
       }
       const double width = cross >= 0.0 ? path_clearance_left_ : path_clearance_right_;
-      if (!beyond_end && best_d <= width && arc >= -stop_distance_back_ - 1e-6 &&
-        arc <= stop_distance_)
+      const bool in_zone = !beyond_end && best_d <= width && arc >= -stop_distance_back_ - 1e-6 &&
+        arc <= stop_distance_;
+      if (in_zone && avoid_keys.count(kv.first) &&
+        best_d > footprint_half_width_ + self_filter_margin_)
       {
+        ++avoided;  // 迂回経路が脇を通る止まっている障害物。止まらずに DWB に避けさせる
+        continue;
+      }
+      if (in_zone) {
         blocking.push_back(kv.first);
       }
     }
@@ -924,7 +1046,8 @@ private:
 
   void publishMarkers(
     const std_msgs::msg::Header & header, const rclcpp::Time & stamp, const tf2::Vector3 & robot,
-    const std::vector<int64_t> & blocking_keys, const std::vector<std::pair<double, double>> & zone,
+    const std::vector<int64_t> & blocking_keys, const std::set<int64_t> & avoid_keys,
+    const std::vector<std::pair<double, double>> & zone,
     const std::vector<std::pair<double, double>> & deadband_zone,
     const std::vector<Point3> & ignored_cells)
   {
@@ -957,6 +1080,8 @@ private:
       std_msgs::msg::ColorRGBA col;
       if (blocking.count(kv.first)) {
         col = color(1.0f, 0.1f, 0.1f, 0.9f);  // 経路を塞いでいる
+      } else if (avoid_keys.count(kv.first)) {
+        col = color(0.1f, 0.85f, 1.0f, 0.85f);  // 迂回する止まっている障害物 (global_costmap に書き込み中)
       } else if ((stamp - c.last_seen).seconds() <= observed_clear_time_) {
         // 今見えている (点群はまばらなので observed_clear_time 以内に見えたものを含める)
         col = color(1.0f, 0.6f, 0.0f, 0.8f);
@@ -1058,7 +1183,8 @@ private:
     text.color = stop_ ? color(1.0f, 0.2f, 0.2f, 1.0f) :
       (deadband_active_ ? color(1.0f, 0.85f, 0.0f, 1.0f) : color(0.3f, 1.0f, 0.4f, 1.0f));
     text.text = "[" + zone_label_ + "] " + (stop_ ?
-      "WAIT_BLOCKED (" + std::to_string(blocking_keys.size()) + " cells)" : "CLEAR");
+      "WAIT_BLOCKED (" + std::to_string(blocking_keys.size()) + " cells)" :
+      (avoiding_cells_ > 0 ? "AVOIDING (" + std::to_string(avoiding_cells_) + " cells)" : "CLEAR"));
     text.lifetime = lifetime;
     arr.markers.push_back(text);
 
@@ -1143,15 +1269,27 @@ private:
     if (want_blocking) {pub_cells_blocking_->publish(blocked);}
   }
 
-  // global_costmap 用の空の点群と、local_costmap 消去用の全ビーム +inf スキャン
-  void publishCostmapPlaceholders(const std_msgs::msg::Header & header)
+  // costmap 用の出力
+  //  - global_costmap: 消去用にセンサの周り (水平 max_range) の円周上の点 (sensor frame) を出し、
+  //    書き込み用に迂回する止まっている障害物のセル (global frame) を出す (迂回しないときは空)。
+  //    消去 → 書き込みの順に処理されるため、セルが無くなると次の更新で消える。
+  //  - local_costmap: 消去用の全ビーム +inf スキャン
+  void publishCostmapOutputs(
+    const std_msgs::msg::Header & sensor_header, const std_msgs::msg::Header & global_header,
+    const std::vector<Point3> & avoid_points)
   {
-    const std::vector<Point3> empty;
-    pub_costmap_marking_->publish(makeCloud(header, empty));
-    pub_costmap_clearing_->publish(makeCloud(header, empty));
+    pub_costmap_marking_->publish(makeCloud(global_header, avoid_points));
+
+    std::vector<Point3> ring;
+    ring.reserve(720);
+    for (int i = 0; i < 720; ++i) {
+      const double a = -M_PI + i * M_PI / 360.0;
+      ring.push_back(Point3{max_range_ * std::cos(a), max_range_ * std::sin(a), 0.0});
+    }
+    pub_costmap_clearing_->publish(makeCloud(sensor_header, ring));
 
     sensor_msgs::msg::LaserScan scan;
-    scan.header = header;
+    scan.header = sensor_header;
     scan.angle_min = -M_PI;
     scan.angle_max = M_PI;
     // 遠方でも消去レイの間に隙間ができないよう 0.5 度刻み (8 m 先で約 7 cm 間隔)
@@ -1178,7 +1316,8 @@ private:
 
     std_msgs::msg::String status;
     status.data = sensor_lost ? "NO_SENSOR" :
-      (stop_ ? "WAIT_BLOCKED" : (zone_type_ == "pass_through" ? "PASS_THROUGH" : "CLEAR"));
+      (stop_ ? "WAIT_BLOCKED" : (avoiding_cells_ > 0 ? "AVOIDING" :
+      (zone_type_ == "pass_through" ? "PASS_THROUGH" : "CLEAR")));
     pub_status_->publish(status);
   }
 
@@ -1250,6 +1389,13 @@ private:
   double zone_lookahead_{6.0};         // 不感帯・costmap 除外の前方の長さ [m]
   double zone_lookbehind_{1.0};        // 不感帯・costmap 除外の後方の長さ [m]
   bool deadband_active_{false};        // 直近の点群処理時に不感帯があったか (可視化用)
+  bool avoid_{false};                  // 止まっている障害物を迂回するか
+  double avoid_wait_{1.0};             // 止まっている障害物とするまでの時間 [s]
+  double avoid_radius_{6.0};
+  double avoid_margin_{0.1};
+  double stationary_merge_radius_{0.2};
+  int stationary_merge_steps_{3};
+  int avoiding_cells_{0};              // 直近の判定で迂回のため数えなかったセル数 (状態表示用)
   bool publish_markers_;
 
   std::vector<std::pair<double, double>> path_;

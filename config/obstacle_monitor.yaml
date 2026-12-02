@@ -53,12 +53,26 @@ obstacle_monitor:
     #                                           割合 1.0 の側は停止判定しない。不感帯の中では人も見えなくなる
     #   costmap_margin                          不感帯の外側で local_costmap に入れない幅 [m] (停止判定には使う)
     #   lookahead / lookbehind                  不感帯・costmap 除外の前方 / 後方の長さ [m] (プランに沿って)
+    #   avoid                                   1 なら地図にない止まっている障害物 (荷物・止まっているロボットや人) を迂回する。
+    #                                           止まっている障害物を global_costmap に書き込み、プランナに避けた経路を作らせる。
+    #                                           歩いている人では今までどおり止まって待つ。ウェイポイント個別 (zone_avoid) で使う想定
+    #   avoid_wait                              最初に見えてから最後に見えたときまでがこの時間以上なら止まっている障害物とする [s]
     # 後方はプランをさかのぼり、足りなければ最初の区間の向きのまま後ろへ延ばす。
     # 後方・左右を広げると、横や斜め後ろから追い抜いてくるものが車体の横に並んだ時点で止まる
     # (ただし YVT は水平 ±105° しか見えないため、車体の真横より後ろは見えない)。
     # GUI の「障害物検出設定」で、ロボットのモデル上に帯を描きながら変更できる。
     zone_topic: /wizurg/obstacle_zone
     zone_timeout: 1.0          # 指令がこの時間途絶えたら normal の設定に戻す [s]
+    # 迂回: この距離以内の止まっている障害物を global_costmap に書き込む [m] (max_range 以下にすること)
+    avoid_radius: 6.0
+    # 迂回: global_costmap に書き込むときに障害物を太らせる幅 [m]。
+    # プランナは車体の幅ぎりぎりの迂回経路を引くことがあり、そのままだと DWB が通れずに止まるため
+    avoid_margin: 0.1
+    # 迂回: 止まっている障害物のセルからこの距離以内でつながっているセルも (たどって) 同じ物として扱う [m]。
+    # 点群がまばらで、止まっている物の縁や回り込んで見えた面のセルはまだ avoid_wait 見えていないため
+    stationary_merge_radius: 0.2
+    # たどるのはこの段数まで (0.2 m × 3 段 ≒ 0.6 m)。壁沿いを歩く人まで壁とつながって止まっている物にならないように
+    stationary_merge_steps: 3
     # normal: 不感帯・costmap 除外なし
     zone.normal.stop_distance: 2.0
     zone.normal.stop_distance_back: 0.0
@@ -68,8 +82,10 @@ obstacle_monitor:
     zone.normal.deadband_left_ratio: 0.0
     zone.normal.deadband_right_ratio: 0.0
     zone.normal.costmap_margin: 0.0
-    zone.normal.lookahead: 6.0
-    zone.normal.lookbehind: 1.0
+    zone.normal.lookahead: 0.0
+    zone.normal.lookbehind: 0.0
+    zone.normal.avoid: 0
+    zone.normal.avoid_wait: 1.0
     # slow: 不感帯・costmap 除外なし
     zone.slow.stop_distance: 2.0
     zone.slow.stop_distance_back: 0.0
@@ -81,6 +97,8 @@ obstacle_monitor:
     zone.slow.costmap_margin: 0.0
     zone.slow.lookahead: 6.0
     zone.slow.lookbehind: 1.0
+    zone.slow.avoid: 0
+    zone.slow.avoid_wait: 1.0
     # stop: 不感帯・costmap 除外なし
     zone.stop.stop_distance: 2.0
     zone.stop.stop_distance_back: 0.0
@@ -92,6 +110,8 @@ obstacle_monitor:
     zone.stop.costmap_margin: 0.0
     zone.stop.lookahead: 6.0
     zone.stop.lookbehind: 1.0
+    zone.stop.avoid: 0
+    zone.stop.avoid_wait: 1.0
     # wait: 不感帯・costmap 除外なし
     zone.wait.stop_distance: 2.0
     zone.wait.stop_distance_back: 0.0
@@ -103,6 +123,8 @@ obstacle_monitor:
     zone.wait.costmap_margin: 0.0
     zone.wait.lookahead: 6.0
     zone.wait.lookbehind: 1.0
+    zone.wait.avoid: 0
+    zone.wait.avoid_wait: 1.0
     # pass_through: 通路に張り出した枝葉など。左側を不感帯にし、右側から来る人では止まる
     zone.pass_through.stop_distance: 2.0
     zone.pass_through.stop_distance_back: 0.0
@@ -114,6 +136,8 @@ obstacle_monitor:
     zone.pass_through.costmap_margin: 0.35
     zone.pass_through.lookahead: 6.0
     zone.pass_through.lookbehind: 1.0
+    zone.pass_through.avoid: 0
+    zone.pass_through.avoid_wait: 1.0
 
     # --- costmap 用の出力 ---
     # local_costmap は memory_cloud (記憶している障害物セル) で障害物を書き込み、

@@ -224,8 +224,12 @@ global_costmap:
       obstacle_layer:
         enabled: true
         plugin: "nav2_costmap_2d::ObstacleLayer"
-        # clearing_cloud  : 消去専用 (marking しない).
-        # static_obstacles: 書き込み専用 (clearing しない). 現段階は空.
+        # clearing_cloud  : 消去専用 (marking しない). obstacle_monitor がセンサの周り (水平 max_range) の
+        #                   円周上に出す点. 毎回この範囲を消去する.
+        # static_obstacles: 書き込み専用 (clearing しない). 迂回が有効な区間で、obstacle_monitor が
+        #                   止まっている障害物のセル (地図座標, z は上端) を出す. それ以外は空.
+        #                   消去 -> 書き込みの順に処理されるため、障害物が無くなると次の更新で消える.
+        # 高さの判定は obstacle_monitor 側で済んでいるため、起伏のある地図でも落とさないよう広く取る.
         observation_sources: clearing_cloud static_obstacles
         clearing_cloud:
           topic: /obstacle_monitor/clearing_cloud
@@ -237,8 +241,8 @@ global_costmap:
           raytrace_max_range: 8.5
           obstacle_min_range: 0.0
           obstacle_max_range: 8.5
-          min_obstacle_height: -0.5
-          max_obstacle_height: 1.5
+          min_obstacle_height: -100.0
+          max_obstacle_height: 100.0
           observation_persistence: 0.0
           expected_update_rate: 0.5
         static_obstacles:
@@ -251,8 +255,8 @@ global_costmap:
           obstacle_max_range: 8.0
           raytrace_min_range: 0.0
           raytrace_max_range: 8.0
-          min_obstacle_height: -0.5
-          max_obstacle_height: 1.5
+          min_obstacle_height: -100.0
+          max_obstacle_height: 100.0
           observation_persistence: 0.0
           expected_update_rate: 0.5
       inflation_layer:
