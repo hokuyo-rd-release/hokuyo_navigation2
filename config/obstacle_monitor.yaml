@@ -12,9 +12,12 @@ obstacle_monitor:
     max_range: 8.0
     # 床の高さ (robot_base_frame 基準) [m]。wizurg は base_link が床から 0.068 m 上
     ground_z: -0.068
-    # 床からこの高さの範囲の点を障害物とする [m]。
-    # 下限を下げすぎると上り坂の路面を障害物と誤検出する。
-    min_obstacle_height: 0.10
+    # 停止判定とコストマップ (local_costmap、迂回時の global_costmap) に使う点群の高さの下限・上限 [m]。
+    # 床からこの高さの範囲の点だけを障害物とする (床の高さは URDF の yvt の位置 (床から 0.64 m) と ground_z で決まる)。
+    # 下限を下げすぎると、遠くの地面や上り坂の路面を障害物と誤検出して止まる
+    # (11/29 ATC の走行記録では地面が床から 0.16〜0.29 m に出ていたため、0.10 -> 0.30 に上げた)。
+    # 上げすぎると低い物 (段差・低い荷物) が見えなくなる。
+    min_obstacle_height: 0.30
     max_obstacle_height: 1.5
     # 自車体の点を除く範囲 (robot_base_frame 基準, nav2 の footprint と同じ) [m]
     footprint_min_x: -0.535
@@ -27,9 +30,15 @@ obstacle_monitor:
     # 視野内にあるのにこの時間点が出なければ「居なくなった」として消す [s]。
     # 点群は 1 フレームではまばらなので、数フレーム分の余裕を持たせる。
     observed_clear_time: 1.0
+    # 最初に見えてから最後に見えたときまでが moving_cell_span [s] 未満のセル (歩いている人の跡など) は、
+    # 視野内で moving_clear_time [s] 点が出なければ消す。人の流れの跡が costmap に残って
+    # ロボットが止まったり避けたりするのを防ぐ (長く見えている壁・荷物は observed_clear_time のまま)
+    moving_cell_span: 0.5
+    moving_clear_time: 0.3
     # 視野外 (近くの低い物が -5° より下に外れた死角など) のセルはこの時間で忘れる [s]。
+    # 長いと、遠くで見えた地面などが近づいて見えなくなっても残り、停止の原因になる (8.0 -> 3.0 に短縮)。
     # 短すぎると目の前の低いロボットを忘れて発進する。
-    memory_timeout: 8.0
+    memory_timeout: 3.0
     # センサの視野 (YVT-35LX: 垂直 -5°〜+35°, 水平 210°)
     sensor_min_elevation_deg: -5.0
     sensor_horizontal_fov_deg: 210.0
@@ -151,4 +160,7 @@ obstacle_monitor:
 
     # RViz 用マーカー (obstacle_monitor/markers) を出すか
     publish_markers: true
+    # RViz / vizanti 用のマーカーを出す周期 [Hz] (停止判定・costmap への出力は点群ごと)。
+    # マーカーは点数が多く (1 回 2 万点前後)、毎フレーム出すと RViz / vizanti が重くなり表示が遅れる
+    marker_rate: 2.0
     publish_rate: 10.0

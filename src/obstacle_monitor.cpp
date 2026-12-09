@@ -19,7 +19,8 @@
 //  視野の下に外れて点が出なくなる。見えなくなっただけで消すと、目の前の障害物を忘れて
 //  走り出してしまうため、メモリのセルは
 //    - 「その位置 (の最も高い点) が現在の視野内にあるのに observed_clear_time 以上点が出ない」
-//      場合のみ消す (= 実際に居なくなったことを確認できた場合)
+//      場合のみ消す (= 実際に居なくなったことを確認できた場合)。ただし短い間 (moving_cell_span 未満)
+//      しか見えなかったセル (歩いている人の跡など) は moving_clear_time で消す
 //    - 視野外 (死角) のセルは memory_timeout [s] で消す
 //  こととする。
 //
@@ -247,7 +248,7 @@ public:
     max_range_ = declare_parameter<double>("max_range", 8.0);
     // 床の高さ (robot_base_frame 基準)。wizurg は base_link が床から 0.068 m 上
     ground_z_ = declare_parameter<double>("ground_z", -0.068);
-    min_obstacle_height_ = declare_parameter<double>("min_obstacle_height", 0.10);
+    min_obstacle_height_ = declare_parameter<double>("min_obstacle_height", 0.30);
     max_obstacle_height_ = declare_parameter<double>("max_obstacle_height", 1.5);
     // 自車体の除外範囲 (robot_base_frame 基準, footprint と同じ)
     footprint_min_x_ = declare_parameter<double>("footprint_min_x", -0.535);
@@ -258,7 +259,14 @@ public:
     // --- 障害物メモリ ---
     cell_size_ = declare_parameter<double>("cell_size", 0.1);
     observed_clear_time_ = declare_parameter<double>("observed_clear_time", 1.0);
-    memory_timeout_ = declare_parameter<double>("memory_timeout", 8.0);
+    // 最初に見えてから最後に見えたときまでが moving_cell_span 未満のセル (歩いている人の跡など) は、
+    // 視野内で moving_clear_time 点が出なければ消す [s]
+    moving_cell_span_ = declare_parameter<double>("moving_cell_span", 0.5);
+    moving_clear_time_ = declare_parameter<double>("moving_clear_time", 0.3);
+    // RViz 用マーカー (obstacle_monitor/markers, markers_2d, cells_*) を出す周期 [Hz]。
+    // 停止判定・costmap への出力は点群ごと。マーカーは点数が多く、毎フレーム出すと RViz / vizanti が重くなる
+    marker_rate_ = declare_parameter<double>("marker_rate", 2.0);
+    memory_timeout_ = declare_parameter<double>("memory_timeout", 3.0);
     sensor_min_elevation_deg_ = declare_parameter<double>("sensor_min_elevation_deg", -5.0);
     sensor_horizontal_fov_deg_ = declare_parameter<double>("sensor_horizontal_fov_deg", 210.0);
     // 視野の端ぎりぎりの点は見えたり見えなかったりするため、この角度だけ内側を視野とみなす
@@ -700,7 +708,10 @@ private:
     }
     pub_memory_cloud_->publish(makeCloud(global_header, memory_points));
 
-    if (publish_markers_) {
+    if (publish_markers_ && (marker_rate_ <= 0.0 || last_marker_steady_.nanoseconds() == 0 ||
+      (steady_clock_.now() - last_marker_steady_).seconds() >= 1.0 / marker_rate_))
+    {
+      last_marker_steady_ = steady_clock_.now();
       publishMarkers(
         global_header, stamp, robot, blocking_keys, avoid_keys, zone, deadband_zone, ignored_cells);
       publishGridCells(global_header, stamp, blocking_keys);
@@ -802,8 +813,13 @@ private:
     for (auto it = memory_.begin(); it != memory_.end(); ) {
       const double age = (stamp - it->second.last_seen).seconds();
       const bool expired = age > memory_timeout_;
+      // 短い間しか見えなかったセル (歩いている人の跡など) は早めに消す。
+      // 長く見えているセル (壁・荷物) は、点群がまばらでもちらつかないよう observed_clear_time 待つ
+      const bool short_lived =
+        (it->second.last_seen - it->second.first_seen).seconds() < moving_cell_span_;
+      const double clear_time = short_lived ? moving_clear_time_ : observed_clear_time_;
       const bool confirmed_gone =
-        age > observed_clear_time_ && isObservable(it->second, global_to_sensor);
+        age > clear_time && isObservable(it->second, global_to_sensor);
       if (expired || confirmed_gone) {
         it = memory_.erase(it);
       } else {
@@ -1039,16 +1055,19 @@ private:
   }
 
   // 床から高さ z_top までの柱を 0.05 m 刻みで積む (高さが分かるように)
+  static constexpr double kColumnStep = 0.15;  // 障害物セルの柱の 1 段の高さ [m]
+
   void addColumn(
     visualization_msgs::msg::Marker & cells, double x, double y, double z_top, double floor_z,
     const std_msgs::msg::ColorRGBA & col) const
   {
-    const int layers = std::max(1, static_cast<int>(std::ceil((z_top - floor_z) / 0.05)));
-    for (int k = 0; k < std::min(layers, 40); ++k) {
+    // 点数を抑えるため 0.15 m 刻み・最大 10 段 (1.5 m)
+    const int layers = std::max(1, static_cast<int>(std::ceil((z_top - floor_z) / kColumnStep)));
+    for (int k = 0; k < std::min(layers, 10); ++k) {
       geometry_msgs::msg::Point p;
       p.x = cellIndex(x) * cell_size_ + 0.5 * cell_size_;
       p.y = cellIndex(y) * cell_size_ + 0.5 * cell_size_;
-      p.z = floor_z + 0.025 + 0.05 * k;
+      p.z = floor_z + 0.5 * kColumnStep + kColumnStep * k;
       cells.points.push_back(p);
       cells.colors.push_back(col);
     }
@@ -1061,7 +1080,9 @@ private:
     const std::vector<std::pair<double, double>> & deadband_zone,
     const std::vector<Point3> & ignored_cells)
   {
-    const auto lifetime = rclcpp::Duration::from_seconds(0.5);
+    // 次のマーカーが出るまで消えないように (marker_rate に合わせる)
+    const auto lifetime = rclcpp::Duration::from_seconds(
+      marker_rate_ > 0.0 ? std::max(0.5, 1.5 / marker_rate_) : 0.5);
     const std::set<int64_t> blocking(blocking_keys.begin(), blocking_keys.end());
     // 床面 (global frame)。ロボットの床面の高さで描く
     const double floor_z = robot.z() + ground_z_;
@@ -1083,7 +1104,7 @@ private:
     cells.pose.orientation.w = 1.0;
     cells.scale.x = cell_size_;
     cells.scale.y = cell_size_;
-    cells.scale.z = 0.05;
+    cells.scale.z = kColumnStep;
     cells.lifetime = lifetime;
     for (const auto & kv : memory_) {
       const MemCell & c = kv.second;
@@ -1371,6 +1392,10 @@ private:
   double self_filter_margin_;
   double cell_size_;
   double observed_clear_time_;
+  double moving_cell_span_;
+  double moving_clear_time_;
+  double marker_rate_;
+  rclcpp::Time last_marker_steady_{0, 0, RCL_STEADY_TIME};
   double memory_timeout_;
   double sensor_min_elevation_deg_;
   double sensor_horizontal_fov_deg_;
