@@ -3,7 +3,8 @@
          type="hokuyo_navigation2::WaypointStartPanel"
          base_class_type="rviz_common::Panel">
     <description>
-      wait 属性のウェイポイントで待機中のロボットを再開させる (/start_waypoint に std_msgs/Empty を送る) ボタン
+      wait 属性のウェイポイントで待機中のロボットを再開させる (/start_waypoint に std_msgs/Empty を送る) ボタンと、
+      走行中の一時停止 (/pause_waypoint) と再開 (/resume_waypoint) のボタン
     </description>
   </class>
 </library>

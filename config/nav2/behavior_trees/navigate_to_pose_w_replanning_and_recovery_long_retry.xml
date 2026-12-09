@@ -1,0 +1,41 @@
+<!--
+  nav2_bt_navigator (Humble) の navigate_to_pose_w_replanning_and_recovery.xml をもとにしたもの。
+  変更点: ルートの NavigateRecovery の number_of_retries を 6 から 100 に増やした。
+
+  progress checker (movement_time_allowance: 30 秒) は、障害物の通過待ちなどでゴールを持ったまま
+  止まっていても失敗を出す。デフォルトの 6 回だと 約 10 分止まっただけで NavigateToPose が
+  ABORTED になる。waypoint_manager は ABORTED になったゴールを送り直さないので、
+  止まったまま動けなくなる。そこで上限を 100 回 (約 2 時間) に増やした。
+  操作者が止めるときは waypoint_manager の /pause_waypoint を使う。この場合はゴールが
+  キャンセルされるので、このリトライ回数とは関係なく、いくらでも待てる。
+-->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="100" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="1.0">
+          <RecoveryNode number_of_retries="1" name="ComputePathToPose">
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
+          </RecoveryNode>
+        </RateController>
+        <RecoveryNode number_of_retries="1" name="FollowPath">
+          <FollowPath path="{path}" controller_id="FollowPath"/>
+          <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
+        </RecoveryNode>
+      </PipelineSequence>
+      <ReactiveFallback name="RecoveryFallback">
+        <GoalUpdated/>
+        <RoundRobin name="RecoveryActions">
+          <Sequence name="ClearingActions">
+            <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+          </Sequence>
+          <Spin spin_dist="1.57"/>
+          <Wait wait_duration="5"/>
+          <BackUp backup_dist="0.30" backup_speed="0.05"/>
+        </RoundRobin>
+      </ReactiveFallback>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

@@ -7,8 +7,10 @@ bt_navigator:
     bt_loop_duration: 10
     default_server_timeout: 20
     wait_for_service_timeout: 1000
-    # 'default_nav_through_poses_bt_xml' and 'default_nav_to_pose_bt_xml' are use defaults:
-    # nav2_bt_navigator/navigate_to_pose_w_replanning_and_recovery.xml
+    # ルートのリトライ回数を 6 -> 100 に増やした BT (障害物待ちなどで長く止まっても ABORTED にしない)
+    # $(find-pkg-share ...) は navigation_launch.py の ParameterFile(allow_substs=True) で展開される
+    default_nav_to_pose_bt_xml: $(find-pkg-share hokuyo_navigation2)/config/nav2/behavior_trees/navigate_to_pose_w_replanning_and_recovery_long_retry.xml
+    # 'default_nav_through_poses_bt_xml' uses the default:
     # nav2_bt_navigator/navigate_through_poses_w_replanning_and_recovery.xml
     # They can be set here or via a RewrittenYaml remap from a parent launch file to Nav2.
     plugin_lib_names:
