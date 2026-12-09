@@ -350,6 +350,9 @@ ros2 run hokuyo_navigation2 coordinator.sh
 **停止の判定**
 
 1. 点群から、床から `min_obstacle_height`〜`max_obstacle_height` の高さの点を障害物とします（自車体の範囲は除外）。
+   この高さの範囲（既定 0.30〜1.5 m）が、停止判定とコストマップ（local_costmap、迂回時の global_costmap）に使う点群の下限・上限です。
+   床の高さは URDF の yvt の位置（床から 0.64 m）と `ground_z` で決まります。下限が低いと遠くの地面や上り坂を障害物と
+   誤検出して止まり、高いと低い物（段差・低い荷物）が見えなくなります。
 2. 障害物点を地図座標の `cell_size` のセルに記録します。
 3. 停止判定の範囲（検出帯）にセルが `min_blocking_cells` 個以上あり、それが `block_confirm_count` フレーム続いたら停止します。
    範囲はグローバルプランに沿って後方 `stop_distance_back`〜前方 `stop_distance`、
@@ -368,10 +371,12 @@ YVT-35LX の垂直視野は -5°〜+35° のため、背の低い物は近づく
 忘れて発進してしまうため、セルは次のときだけ消します。
 
 - その位置がセンサの視野内にあるのに `observed_clear_time` 以上点が出ない（居なくなったことを確認できた）
+  - ただし、最初に見えてから最後に見えたときまでが `moving_cell_span`（0.5 秒）未満のセル（歩いている人の跡など）は
+    `moving_clear_time`（0.3 秒）で消します。人の流れの跡が costmap に残り、ロボットが止まったり避けたりするのを防ぐためです。
 - 視野外（死角）のまま `memory_timeout` が経過した
 
-`memory_timeout` が短いと、目の前に居座る低い障害物を忘れて発進します。長いと、障害物が去っても
-しばらく止まったままになります。
+`memory_timeout`（既定 3 秒）が短いと、目の前に居座る低い障害物を忘れて発進します。長いと、障害物が去っても
+しばらく止まったままになり、遠くで見えた地面なども近づいて見えなくなってから残って停止の原因になります。
 
 **ロボットサイズの設定（重要）**
 
@@ -462,6 +467,7 @@ ros2 topic hz /obstacle_monitor/obstacle_cloud
 ```
 
 RViz（`rviz/nav2_view.rviz` の「Obstacle Monitor」グループ）では `/obstacle_monitor/markers` で次のように表示されます。
+マーカーは点数が多いため `marker_rate`（既定 2 Hz）に間引いて出します（停止判定・costmap への出力は点群ごと）。
 
 | 表示 | 意味 |
 | --- | --- |

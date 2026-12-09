@@ -5,7 +5,7 @@ lio_topic,/rsf/lio_lidar_rate_odom,/rsf/lio_lidar_rate_odom
 run_lio,false,true
 gnss_cov_thre,0.1,0.1
 imu_topic,/hokuyo3d/imu,/imu/data
-slam_mode,gnss,gnss
+slam_mode,pseudo_z0,gnss
 pc_save_distance,0.5,1.0
 wp_save_distance,5.0,4.0
 gnss_min_movement_thre,4.0,4.0

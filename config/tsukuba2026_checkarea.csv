@@ -1,0 +1,4 @@
+map_file,waypoint_file,nav_type,interval
+tsukuba_checkarea,tsukuba_checkarea,gnss,1
+tsukuba_checkarea2,tsukuba_checkarea2,loc,1
+tsukuba_checkarea3,tsukuba_checkarea3,loc,1

@@ -171,6 +171,9 @@ local_costmap:
         # obstacle_monitor を使わない場合は scan 1 つ (/hokuyo3d/scan, marking/clearing とも true) に戻すこと.
         observation_sources: clearing_scan obstacles
         clearing_scan:
+          # 高さの判定は地図座標の z で行われる. 消去用スキャンの点はセンサの高さにあるため、
+          # -0.5〜1.5 のままだと坂・別の階・自己位置の高さのずれでロボットがその外に出たとき
+          # 消去が全部捨てられ、人の跡などの障害物が消えずに残る (11/29 ATC では走行の 38% が範囲外).
           topic: /obstacle_monitor/filtered_scan
           sensor_frame: yvt
           data_type: LaserScan
@@ -179,8 +182,8 @@ local_costmap:
           inf_is_valid: true
           raytrace_min_range: 0.0
           raytrace_max_range: 6.0   # rolling window の角まで届く長さ
-          min_obstacle_height: -0.5
-          max_obstacle_height: 1.5
+          min_obstacle_height: -100.0
+          max_obstacle_height: 100.0
           observation_persistence: 0.0
           expected_update_rate: 0.2
         obstacles:
@@ -207,8 +210,8 @@ global_costmap:
       use_sim_time: True
       global_frame: map
       robot_base_frame: base_link
-      update_frequency: 2.0
-      publish_frequency: 1.0
+      update_frequency: 5.0   # 2.0 -> 5.0 : 迂回で書き込んだ障害物が無くなったら早く消す
+      publish_frequency: 2.0  # 1.0 -> 2.0 : 表示の遅れを短く
       resolution: 0.1
       track_unknown_space: true
       # 実車の外形 (0.73 x 0.58 m). base_link は車体中心より 0.17 m 前にあるため非対称.
