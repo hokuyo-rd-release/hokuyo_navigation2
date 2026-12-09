@@ -692,6 +692,18 @@ Visualization Manager:
           Value: true
       Enabled: true
       Name: Obstacle Monitor
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Initial Motion (gnss switch)
+      Namespaces:
+        {}
+      Topic:
+        Depth: 10
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /initial_motion/markers
+      Value: true
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48

@@ -105,6 +105,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -340,6 +341,15 @@ public:
         zone_request_ = msg->data;
         zone_stamp_ = steady_clock_.now();
         has_zone_request_ = true;
+      });
+    // 障害物の記憶を消す (waypoint_manager が gnss-lio-switch の初期化を終えたとき. 初期化中の地図座標は
+    // 切替の瞬間に飛ぶため、それまでに覚えたセルはずれた位置に残り、車体を囲んで動けなくなることがある)
+    sub_clear_memory_ = create_subscription<std_msgs::msg::Empty>(
+      "obstacle_monitor/clear_memory", rclcpp::QoS(10),
+      [this](const std_msgs::msg::Empty::SharedPtr) {
+        RCLCPP_INFO(get_logger(), "障害物の記憶を消しました (%zu セル)", memory_.size());
+        memory_.clear();
+        block_streak_ = 0;
       });
     sub_plan_ = create_subscription<nav_msgs::msg::Path>(
       plan_topic, rclcpp::QoS(1),
@@ -1330,6 +1340,7 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_cloud_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr sub_plan_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_zone_;
+  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr sub_clear_memory_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_stop_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_status_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_obstacle_cloud_;
